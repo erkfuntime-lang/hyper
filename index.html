@@ -142,6 +142,12 @@ body.touch.ingame #touch{display:block}
     <div id="netChoose"><button class="big" id="netHost">HOST GAME</button><div style="margin:12px 0"><input id="netCode" maxlength="5" placeholder="ROOM CODE" style="text-transform:uppercase;text-align:center;font:700 16px Orbitron,sans-serif;padding:7px;width:150px"> <button class="ghost" id="netJoin">JOIN</button></div></div>
     <div id="netRoom" style="display:none"><div>ROOM CODE <b id="netRoomCode" style="font-size:28px;letter-spacing:6px"></b></div><div id="netPlayers" style="margin:10px 0"></div><button class="big" id="netStart">START MATCH</button></div>
     <div class="small" id="netMsg" style="min-height:18px;margin:8px 0"></div>
+    <details style="margin:6px 0"><summary class="small" style="cursor:pointer">Can't connect? Connect manually (no server needed)</summary>
+      <div class="small" style="margin:6px 0">Host: press NEW INVITE, send the text to your friend. Friend: paste the invite, press CREATE REPLY, send the reply back. Host: paste the reply, press ACCEPT.</div>
+      <textarea id="mOut" readonly rows="3" style="width:100%;font:11px monospace" placeholder="Text to send to the other player appears here"></textarea>
+      <textarea id="mIn" rows="3" style="width:100%;font:11px monospace" placeholder="Paste the text you received here"></textarea>
+      <div class="actions" style="justify-content:center"><button class="ghost" id="mOffer">NEW INVITE (host)</button><button class="ghost" id="mAccept">ACCEPT REPLY (host)</button><button class="ghost" id="mReply">CREATE REPLY (joiner)</button></div>
+    </details>
     <button class="ghost" id="netBack">BACK</button>
   </div>
 </div>
@@ -6655,6 +6661,11 @@ UI.showOver = function (r) {
 const NET_MAX = 4, NET_RATE = 0.05;
 
 /* ---- transports (a test harness may provide window.NetTransport) ---- */
+const NET_ICE = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:global.stun.twilio.com:3478'] },
+  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+  { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' },
+];
 const PeerTransport = {
   wrap(c) {
     const o = { send(m) { try { if (c.open) c.send(m); } catch (e) { /* ignore */ } }, close() { try { c.close(); } catch (e) { /* ignore */ } }, onmessage: null, onclose: null };
@@ -6663,30 +6674,65 @@ const PeerTransport = {
   },
   host(code, onReady, onConn, onErr) {
     if (typeof Peer === 'undefined') return onErr('Networking library failed to load.');
-    const p = new Peer('htrust-' + code);
-    p.on('open', () => onReady()); p.on('connection', (c) => c.on('open', () => onConn(this.wrap(c))));
+    const p = new Peer('htrust-' + code, { config: { iceServers: NET_ICE } });
+    p.on('open', () => onReady()); p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* ignore */ } }); p.on('connection', (c) => c.on('open', () => onConn(this.wrap(c))));
     p.on('error', (e) => onErr(e.type === 'unavailable-id' ? 'retry' : 'Could not reach the matchmaking service (' + e.type + ').'));
     return p;
   },
   join(code, onOpen, onErr) {
     if (typeof Peer === 'undefined') return onErr('Networking library failed to load.');
-    const p = new Peer(); let done = false;
+    const p = new Peer({ config: { iceServers: NET_ICE } }); let done = false;
     p.on('open', () => {
-      const c = p.connect('htrust-' + code, { serialization: 'json' });
+      Net.say('Reached the matchmaking service. Contacting the host...');
+      const c = p.connect('htrust-' + code, { serialization: 'json', reliable: true });
       c.on('open', () => { done = true; onOpen(this.wrap(c)); });
-      setTimeout(() => { if (!done) onErr('No room answered to that code.'); }, 9000);
+      setTimeout(() => { if (!done) onErr('Could not open a direct link to the host (network may block it). Try the manual connect option below.'); }, 25000);
     });
+    setTimeout(() => { if (!p.open && !done) onErr('Could not reach the matchmaking service. Check your internet, or use the manual connect option below.'); }, 12000);
     p.on('error', (e) => onErr(e.type === 'peer-unavailable' ? 'No room with that code.' : 'Connection failed (' + e.type + ').'));
     return p;
   },
 };
 
+/* ---- serverless manual pairing: copy/paste invite and reply text ---- */
+const ManualRTC = {
+  cfg() { return { iceServers: NET_ICE }; },
+  gather(pc) {
+    return new Promise((res) => {
+      const done = () => res(btoa(JSON.stringify(pc.localDescription)));
+      if (pc.iceGatheringState === 'complete') return done();
+      pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') done(); });
+      setTimeout(done, 5000);
+    });
+  },
+  wrapCh(ch) {
+    const o = { send(m) { if (ch.readyState === 'open') ch.send(JSON.stringify(m)); }, close() { try { ch.close(); } catch (e) { /* ignore */ } }, onmessage: null, onclose: null };
+    ch.onmessage = (e) => o.onmessage && o.onmessage(JSON.parse(e.data)); ch.onclose = () => o.onclose && o.onclose();
+    return o;
+  },
+  async makeInvite(onConn) {
+    const pc = new RTCPeerConnection(this.cfg()), ch = pc.createDataChannel('g');
+    ch.onopen = () => onConn(this.wrapCh(ch));
+    await pc.setLocalDescription(await pc.createOffer());
+    return { pc, text: await this.gather(pc) };
+  },
+  async accept(pc, text) { await pc.setRemoteDescription(JSON.parse(atob(text.trim()))); },
+  async makeReply(invite, onOpen) {
+    const pc = new RTCPeerConnection(this.cfg());
+    pc.ondatachannel = (e) => { const ch = e.channel, go = () => onOpen(this.wrapCh(ch)); if (ch.readyState === 'open') go(); else ch.onopen = go; };
+    await pc.setRemoteDescription(JSON.parse(atob(invite.trim())));
+    await pc.setLocalDescription(await pc.createAnswer());
+    return this.gather(pc);
+  },
+};
+
 /* keep only plain numbers/strings/bools (and small number arrays) of an object */
+const NET_INT = new Set(['x', 'y', 'vx', 'vy', 'hp', 'maxHp', 'sz', 'speed', 'radius', 'x1', 'y1', 'x2', 'y2', 'r', 'r0', 'r1', 'ox', 'oy']);
 function netSlim(o, keys) {
   const r = {};
   for (const k of keys || Object.keys(o)) {
     const v = o[k];
-    if (typeof v === 'number') r[k] = Math.round(v * 100) / 100;
+    if (typeof v === 'number') r[k] = NET_INT.has(k) ? Math.round(v) : Math.round(v * 100) / 100;
     else if (typeof v === 'string' || typeof v === 'boolean') r[k] = v;
     else if (Array.isArray(v) && v.length < 40 && v.every((x) => typeof x === 'number' || (Array.isArray(x) && x.every((y) => typeof y === 'number')))) r[k] = v;
   }
@@ -6712,7 +6758,7 @@ const Net = {
   leave(silent) {
     for (const c of this.conns) { try { c.close(); } catch (e) { /* ignore */ } }
     try { if (this.peer && this.peer.destroy) this.peer.destroy(); } catch (e) { /* ignore */ }
-    this.role = null; this.conns = []; this.seats = []; this.peer = null; this.others = []; this.players = []; this.lobby = []; this.started = false;
+    NetTick.stop(); this.role = null; this.conns = []; this.seats = []; this.peer = null; this.others = []; this.players = []; this.lobby = []; this.started = false;
     NetUI.sync();
   },
 
@@ -6758,12 +6804,17 @@ const Net = {
   join(code) {
     code = (code || '').trim().toUpperCase(); if (code.length < 4) return this.say('Enter the 4-letter room code.');
     this.leave(); this.say('Connecting...');
-    this.peer = this.transport().join(code, (conn) => {
-      this.role = 'client'; this.conns = [conn]; this.code = code; this.started = false; this.say('Connected. Waiting for the host to start.');
-      conn.onmessage = (m) => this.clientMsg(m);
-      conn.onclose = () => this.hostLost();
-      const mm = this.mine(); conn.send({ t: 'hello', ship: mm.ship, lo: mm.lo }); NetUI.sync();
-    }, (err) => this.say(err));
+    this.peer = this.transport().join(code, (conn) => this.clientOpen(conn, code), (err) => this.say(err));
+  },
+  clientOpen(conn, code) {
+    this.role = 'client'; this.conns = [conn]; this.code = code; this.started = false; this.say('Connected. Waiting for the host to start.');
+    conn.onmessage = (m) => this.clientMsg(m);
+    conn.onclose = () => this.hostLost();
+    const mm = this.mine(); conn.send({ t: 'hello', ship: mm.ship, lo: mm.lo }); NetUI.sync();
+  },
+  hostManual() {
+    this.leave(); this.code = 'LAN'; this.role = 'host'; this.started = false; this.lobby = [{ id: 0, name: 'Host', ship: this.ship }];
+    this.say('Manual room open. Use NEW INVITE for each friend.'); NetUI.sync();
   },
   hostLost() {
     if (!this.role) return; const g = UI.game, was = this.started;
@@ -6781,7 +6832,8 @@ const Net = {
   },
   beginClient(m) {
     const g = UI.game, mm = this.mine(); Sound.unlock(); Sound.playMusic();
-    g.start(mm.ship, 'waves', mm.lo); g.zoom = 1; this.snap = null; this.snapAge = 0;
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    Net.starting = true; g.start(mm.ship, 'waves', mm.lo); Net.starting = false; g.zoom = 1; this.snap = null; this.snapAge = 0;
     UI.show('game'); Sound.duckMusic(true);
   },
 
@@ -6789,7 +6841,7 @@ const Net = {
   startMatch() {
     if (this.role !== 'host' || this.started) return;
     const g = UI.game, mm = this.mine(); this.started = true; Sound.unlock(); Sound.playMusic();
-    g.start(mm.ship, 'waves', mm.lo);
+    Net.starting = true; g.start(mm.ship, 'waves', mm.lo); Net.starting = false;
     const hostSeat = { id: 0, name: 'Host', P: g.P, input: g.input, rec: null };
     this.seats = [hostSeat]; g.P.netSeat = 0; g.P.netName = 'Host';
     let n = 0;
@@ -6800,7 +6852,7 @@ const Net = {
       netWithSeat(g, seat, () => g.resetSlot2());
       this.seats.push(seat); rec.conn.send({ t: 'start', id: rec.id });
     }
-    this.lastWave = 1; this.snapT = 0;
+    this.lastWave = 1; this.snapT = 0; NetTick.start(); if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
     g.setBanner('CO-OP: WAVE 1', this.seats.length + ' pilots deployed', 3.5);
     UI.show('game'); Sound.duckMusic(true);
   },
@@ -6820,7 +6872,7 @@ const Net = {
   },
 
   /* ---------- host per-frame ---------- */
-  hostPost(g, dt) {
+  hostPre(g, dt) {
     const sdt = dt * (g.timeScale || 1);
     for (const seat of this.seats) {
       if (seat.id === 0) continue;
@@ -6830,9 +6882,13 @@ const Net = {
         g.updatePlayer(sdt); g.updateSlot2(sdt);
         const u = g.ultAct;
         if (u) { P.invT = Math.max(P.invT, 0.25); u.t += sdt; if (ULTS[u.id].update.call(g, P, u, sdt)) { g.ultAct = null; P.ultAlpha = null; } }
-        this.remoteHits(g);
-        if (!P.dead) g.playerEnemyCollisions();
       });
+    }
+  },
+  hostPost(g, dt) {
+    for (const seat of this.seats) {
+      if (seat.id === 0) continue;
+      netWithSeat(g, seat, () => { if (g.P.dead) return; this.remoteHits(g); if (!g.P.dead) g.playerEnemyCollisions(); });
     }
     if (g.wave.n !== this.lastWave) { if (g.wave.n > this.lastWave) for (const s of this.seats) if (s.P.dead) this.revive(g, s); this.lastWave = g.wave.n; }
     if (g.P.dead) { const t = this.seats.find((s) => !s.P.dead); if (t) { const k = Math.min(1, 6 * dt); g.cam.x += (t.P.x - g.cam.x) * k; g.cam.y += (t.P.y - g.cam.y) * k; } }
@@ -6873,10 +6929,10 @@ const Net = {
       bn: g.banner ? { text: g.banner.text, sub: g.banner.sub, t: g.banner.t, max: g.banner.max } : null,
       fd: g.feed.slice(0, 5).map((f) => [f.text, f.cls, f.t]),
       E: g.enemies.filter((e) => !e.dead && near(e.x, e.y)).slice(0, 80).map((e) => netSlim(e, NET_E)),
-      B: g.bullets.filter((b) => near(b.x, b.y)).slice(0, 320).map((b) => netSlim(b, NET_B)),
+      B: g.bullets.filter((b) => near(b.x, b.y)).slice(0, 200).map((b) => [Math.round(b.x), Math.round(b.y), Math.round(b.vx), Math.round(b.vy), b.team === 'p' ? 1 : 0, b.kind || 0, b.col || 0, b.sz || 0, b.len || 0, b.burst ? 1 : 0, b.curve || 0]),
       M: g.missiles.filter((m) => !m.lodged && near(m.x, m.y)).slice(0, 60).map((m) => netSlim(m, NET_M)),
       R: g.rings.slice(0, 30).map((r) => netSlim(r)), X: g.explosions.slice(0, 30).map((r) => netSlim(r)), BF: g.bombFx.slice(0, 20).map((r) => netSlim(r)),
-      L: g.lasers.slice(0, 10).map((r) => netSlim(r)), U: g.ufx.slice(0, 80).map((r) => netSlim(r)),
+      L: g.lasers.slice(0, 10).map((r) => netSlim(r)), U: g.ufx.slice(-28).map((r) => netSlim(r)),
     };
     for (const s of this.seats) {
       if (s.id === 0) continue;
@@ -6899,7 +6955,7 @@ const Net = {
     if (s.you) { myP.cd = s.you.cd; myP.cd2 = s.you.cd2; myP.ult = s.you.ult; }
     if (myP.shield < old - 1) { g.hurt = Math.min(1, g.hurt + Math.min(0.5, (old - myP.shield) / 80)); Sound.play('hit', { vol: 0.4, gap: 0.08 }); }
     g.enemies = s.E.map((e) => { e.S = SHIPS[e.key]; if (e.kind !== 'ship') e.U = SQUAD[e.key]; e.dead = false; e.tether = null; return e; }).filter((e) => e.kind === 'ship' ? !!e.S : !!e.U);
-    g.bullets = s.B; g.missiles = s.M; g.rings = s.R; g.explosions = s.X; g.bombFx = s.BF; g.lasers = s.L; g.ufx = s.U.map((f) => (f.t = f.t || 0, f));
+    g.bullets = s.B.map((a) => ({ x: a[0], y: a[1], vx: a[2], vy: a[3], team: a[4] ? 'p' : 'e', kind: a[5] || undefined, col: a[6] || undefined, sz: a[7] || undefined, len: a[8] || undefined, burst: !!a[9], curve: a[10] })); g.missiles = s.M; g.rings = s.R; g.explosions = s.X; g.bombFx = s.BF; g.lasers = s.L; g.ufx = s.U.map((f) => (f.t = f.t || 0, f));
     g.wave = Object.assign(g.wave, s.w); g.score = s.sc; g.kills = s.kl; g.shake = Math.max(g.shake * 0.5, s.sk * 0.6); g.timeLock = s.tl ? 1 : 0;
     g.banner = s.bn; g.feed = s.fd.map((f) => ({ text: f[0], cls: f[1], t: f[2] }));
   },
@@ -6932,12 +6988,32 @@ const Net = {
   sendEv(k) { if (this.conns[0]) this.conns[0].send({ t: 'ev', k }); },
 };
 
+/* ---- keep the host simulating when its tab is in the background (browsers pause requestAnimationFrame there) ---- */
+const NetTick = {
+  w: null, last: 0,
+  start() {
+    if (this.w) return;
+    try {
+      this.w = new Worker(URL.createObjectURL(new Blob(['setInterval(function(){postMessage(0)},20)'])));
+      this.last = performance.now();
+      this.w.onmessage = () => {
+        const now = performance.now(), dt = Math.min(0.05, (now - this.last) / 1000); this.last = now;
+        const g = UI.game;
+        if (document.hidden && Net.role === 'host' && Net.started && g.state === 'playing') { Input.apply(g); g.update(dt); }
+      };
+    } catch (e) { this.w = null; }
+  },
+  stop() { if (this.w) { this.w.terminate(); this.w = null; } },
+};
+
 /* ---- Game hooks ---- */
+const _stK = Game.prototype.start;
+Game.prototype.start = function (...a) { if (Net.role && !Net.starting) Net.leave(true); return _stK.apply(this, a); };
 const _upK = Game.prototype.update;
 Game.prototype.update = function (dt) {
   if (Net.role === 'client' && Net.started) return Net.clientTick(this, dt);
   const live = Net.role === 'host' && Net.started && this.state === 'playing';
-  if (live) { this._tg = Net.seats.length > 1 ? 1 : 0; }
+  if (live) Net.hostPre(this, dt);
   _upK.call(this, dt);
   if (live && this.state === 'playing') Net.hostPost(this, dt);
 };
@@ -7030,6 +7106,11 @@ const NetUI = {
     b('netHost', () => Net.host()); b('netJoin', () => Net.join($('netCode').value));
     b('netStart', () => Net.startMatch());
     b('netBack', () => { Net.leave(); UI.show('title'); });
+    const fail = (e) => Net.say('Manual connect failed: ' + (e && e.message ? e.message : e));
+    
+    b('mOffer', async () => { try { if (Net.role !== 'host') Net.hostManual(); Net.say('Creating invite...'); const r = await ManualRTC.makeInvite((conn) => Net.hostAccept(conn)); Net.pendingPc = r.pc; $('mOut').value = r.text; Net.say('Send the invite text to your friend, then paste their reply below and press ACCEPT.'); } catch (e) { fail(e); } });
+    b('mAccept', async () => { try { await ManualRTC.accept(Net.pendingPc, $('mIn').value); Net.say('Reply accepted. Connecting...'); } catch (e) { fail(e); } });
+    b('mReply', async () => { try { Net.say('Creating reply...'); $('mOut').value = await ManualRTC.makeReply($('mIn').value, (conn) => Net.clientOpen(conn, 'LAN')); Net.say('Send this reply text back to the host.'); } catch (e) { fail(e); } });
   },
   cycle(d) {
     const i = SHIP_ORDER.indexOf(Net.ship); Net.ship = SHIP_ORDER[(i + d + SHIP_ORDER.length) % SHIP_ORDER.length]; UI.sel = Net.ship;
